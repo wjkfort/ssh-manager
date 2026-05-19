@@ -623,6 +623,13 @@ impl App {
 
                 let ssh_result = ssh::connect_and_shell(&server).await;
 
+                // Clear main screen + reset cursor before re-entering alt-screen
+                crossterm::execute!(
+                    io::stdout(),
+                    crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+                    crossterm::cursor::MoveTo(0, 0),
+                )?;
+
                 let mut new_stdout = stdout();
                 crossterm::execute!(
                     new_stdout,
@@ -632,6 +639,8 @@ impl App {
 
                 let backend = CrosstermBackend::new(new_stdout);
                 *terminal = Terminal::new(backend)?;
+                terminal.clear()?;
+                crossterm::execute!(io::stdout(), crossterm::cursor::MoveTo(0, 0))?;
 
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 unsafe { libc::tcflush(std::io::stdin().as_raw_fd(), libc::TCIFLUSH); }
