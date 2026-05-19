@@ -1,0 +1,13 @@
+mod app;
+mod models;
+mod ssh;
+mod storage;
+mod ui;
+
+use anyhow::Result;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let mut app = app::App::new()?;
+    app.run().await
+}
