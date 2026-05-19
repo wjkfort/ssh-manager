@@ -1,5 +1,5 @@
-use crate::models::{FormField, Server};
-use crate::{ssh, storage, ui};
+use crate::models::{FileEntry, FormField, Server};
+use crate::{ssh, storage, transfer, ui};
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::CrosstermBackend;
@@ -22,6 +22,8 @@ pub enum AppState {
     Form(FormState),
     DeleteConfirm { index: usize },
     Connecting { index: usize },
+    TransferConnecting { index: usize },
+    Transfer(Box<TransferState>),
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +32,41 @@ pub struct FormState {
     pub fields: Vec<FormField>,
     pub active_field: usize,
     pub editing_index: Option<usize>,
+}
+
+/// Which panel currently has focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Panel {
+    Local,
+    Remote,
+}
+
+/// State of one file-browser panel.
+#[derive(Debug, Clone)]
+pub struct TransferPanel {
+    pub path: String,
+    pub entries: Vec<FileEntry>,
+    pub selected: usize,
+}
+
+/// Progress tracking for a transfer.
+pub struct TransferProgress {
+    pub filename: String,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+/// File transfer mode state.
+pub struct TransferState {
+    pub server_name: String,
+    pub session: Option<transfer::TransferSession>,
+    pub local: TransferPanel,
+    pub remote: TransferPanel,
+    pub active_panel: Panel,
+    pub progress: Option<TransferProgress>,
+    pub confirm_delete: Option<(Panel, String, bool)>,
+    pub transfer_task: Option<tokio::task::JoinHandle<Result<String, anyhow::Error>>>,
+    pub cancel: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl App {
@@ -194,6 +231,13 @@ impl App {
             KeyCode::Char('n') => self.start_add(),
             KeyCode::Char('e') => self.start_edit(),
             KeyCode::Char('d') => self.start_delete_confirm(),
+            KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL => {
+                if !self.servers.is_empty() {
+                    self.state = AppState::TransferConnecting {
+                        index: self.selected_index(),
+                    };
+                }
+            }
             KeyCode::Enter => {
                 if !self.servers.is_empty() {
                     self.state = AppState::Connecting {
@@ -252,6 +296,262 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Transfer mode keyboard handling
+    // ------------------------------------------------------------------
+
+    fn handle_transfer_key(&mut self, key: KeyEvent) {
+        // Extract transfer action before borrowing self again
+        struct Action {
+            kind: String, // "upload" | "download" | "delete" | "nav_in" | "nav_up" | "exit" | "switch"
+            source: String,
+            dest: String,
+            name: String,
+            is_dir: bool,
+        }
+
+        let action = {
+            let ts = match &mut self.state {
+                AppState::Transfer(ts) => ts,
+                _ => return,
+            };
+
+            if ts.confirm_delete.is_some() {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        let (panel, path, is_dir) = ts.confirm_delete.take().unwrap();
+                        self.do_transfer_delete(panel, &path, is_dir);
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        ts.confirm_delete = None;
+                    }
+                    _ => {}
+                }
+                return;
+            }
+
+            let panel = match ts.active_panel {
+                Panel::Local => &mut ts.local,
+                Panel::Remote => &mut ts.remote,
+            };
+
+            match key.code {
+                KeyCode::Esc => {
+                    self.state = AppState::List;
+                    self.status_message = "已退出文件传输".into();
+                    return;
+                }
+                KeyCode::Tab => {
+                    ts.active_panel = match ts.active_panel {
+                        Panel::Local => Panel::Remote,
+                        Panel::Remote => Panel::Local,
+                    };
+                    return;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if panel.selected > 0 {
+                        panel.selected -= 1;
+                    }
+                    return;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if panel.selected + 1 < panel.entries.len() {
+                        panel.selected += 1;
+                    }
+                    return;
+                }
+                KeyCode::Enter => {
+                    if !panel.entries.is_empty() && panel.entries[panel.selected].is_dir {
+                        self.navigate_into();
+                    }
+                    return;
+                }
+                KeyCode::Backspace => {
+                    self.navigate_up();
+                    return;
+                }
+                KeyCode::Char('u') => {
+                    if ts.active_panel == Panel::Local && !ts.local.entries.is_empty() {
+                        let e = &ts.local.entries[ts.local.selected];
+                        let local_path = format!("{}/{}", ts.local.path.trim_end_matches('/'), e.name);
+                        let remote_path = format!("{}/{}", ts.remote.path.trim_end_matches('/'), e.name);
+                        Some(Action { kind: "upload".into(), source: local_path, dest: remote_path, name: e.name.clone(), is_dir: e.is_dir })
+                    } else { None }
+                }
+                KeyCode::Char('w') => {
+                    if ts.active_panel == Panel::Remote && !ts.remote.entries.is_empty() {
+                        let e = &ts.remote.entries[ts.remote.selected];
+                        let remote_path = format!("{}/{}", ts.remote.path.trim_end_matches('/'), e.name);
+                        let local_path = format!("{}/{}", ts.local.path.trim_end_matches('/'), e.name);
+                        Some(Action { kind: "download".into(), source: remote_path, dest: local_path, name: e.name.clone(), is_dir: e.is_dir })
+                    } else { None }
+                }
+                KeyCode::Delete => {
+                    if !panel.entries.is_empty() {
+                        let e = &panel.entries[panel.selected];
+                        let full_path = format!("{}/{}", panel.path.trim_end_matches('/'), e.name);
+                        ts.confirm_delete = Some((ts.active_panel, full_path, e.is_dir));
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }; // ts borrow ends here
+
+        if let Some(a) = action {
+            self.start_transfer(&a.kind, a.source, a.dest, a.name, a.is_dir);
+        }
+    }
+
+    /// Navigate into the selected directory.
+    fn navigate_into(&mut self) {
+        let ts = match &mut self.state {
+            AppState::Transfer(ts) => ts,
+            _ => return,
+        };
+        let panel = match ts.active_panel {
+            Panel::Local => &mut ts.local,
+            Panel::Remote => &mut ts.remote,
+        };
+        if panel.entries.is_empty() {
+            return;
+        }
+        let entry = &panel.entries[panel.selected];
+        if !entry.is_dir {
+            return;
+        }
+        let new_path = format!("{}/{}", panel.path.trim_end_matches('/'), entry.name);
+        panel.path = new_path;
+        panel.selected = 0;
+        panel.entries.clear();
+        // Actual refresh happens in event_loop
+    }
+
+    /// Navigate up one directory level.
+    fn navigate_up(&mut self) {
+        let ts = match &mut self.state {
+            AppState::Transfer(ts) => ts,
+            _ => return,
+        };
+        let panel = match ts.active_panel {
+            Panel::Local => &mut ts.local,
+            Panel::Remote => &mut ts.remote,
+        };
+        if let Some(parent) = panel.path.trim_end_matches('/').rsplit_once('/') {
+            panel.path = if parent.0.is_empty() { "/".into() } else { parent.0.into() };
+            panel.selected = 0;
+            panel.entries.clear();
+        }
+    }
+
+    /// Start an async upload or download.
+    fn start_transfer(&mut self, direction: &str, source: String, dest: String, filename: String, is_dir: bool) {
+        let ts = match &mut self.state {
+            AppState::Transfer(ts) => ts,
+            _ => return,
+        };
+        let sftp = match ts.session {
+            Some(ref session) => session.sftp.clone(),
+            None => {
+                self.status_message = "SFTP 会话未建立".into();
+                return;
+            }
+        };
+        let (progress_tx, _progress_rx) = tokio::sync::watch::channel(("准备传输".into(), 0u64, 0u64));
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+
+        let handle: tokio::task::JoinHandle<Result<String, anyhow::Error>> = match (direction, is_dir) {
+            ("upload", false) => {
+                let src = source.clone();
+                let dst = dest.clone();
+                let name = filename.clone();
+                tokio::spawn(async move {
+                    let res = transfer::upload_file(&sftp, &src, &dst, progress_tx).await;
+                    match res {
+                        Ok(n) => Ok(format!("上传完成: {} ({})", name, human_size_str(n))),
+                        Err(e) => Err(e),
+                    }
+                })
+            }
+            ("upload", true) => {
+                let src = source.clone();
+                let dst = dest.clone();
+                let name = filename.clone();
+                tokio::spawn(async move {
+                    let res = transfer::upload_dir(&sftp, &src, &dst, progress_tx).await;
+                    match res {
+                        Ok(n) => Ok(format!("目录上传完成: {} ({})", name, human_size_str(n))),
+                        Err(e) => Err(e),
+                    }
+                })
+            }
+            ("download", false) => {
+                let src = source.clone();
+                let dst = dest.clone();
+                let name = filename.clone();
+                tokio::spawn(async move {
+                    let res = transfer::download_file(&sftp, &src, &dst, progress_tx).await;
+                    match res {
+                        Ok(n) => Ok(format!("下载完成: {} ({})", name, human_size_str(n))),
+                        Err(e) => Err(e),
+                    }
+                })
+            }
+            ("download", true) => {
+                let src = source.clone();
+                let dst = dest.clone();
+                let name = filename.clone();
+                tokio::spawn(async move {
+                    let res = transfer::download_dir(&sftp, &src, &dst, progress_tx).await;
+                    match res {
+                        Ok(n) => Ok(format!("目录下载完成: {} ({})", name, human_size_str(n))),
+                        Err(e) => Err(e),
+                    }
+                })
+            }
+            _ => return,
+        };
+
+        ts.transfer_task = Some(handle);
+        ts.cancel = Some(cancel_tx);
+        ts.progress = Some(TransferProgress {
+            filename,
+            bytes_done: 0,
+            bytes_total: 0,
+        });
+    }
+
+    /// Execute a delete on the transfer panel.
+    fn do_transfer_delete(&mut self, panel: Panel, path: &str, is_dir: bool) {
+        let ts = match &mut self.state {
+            AppState::Transfer(ts) => ts,
+            _ => return,
+        };
+        // Local delete
+        if panel == Panel::Local {
+            let result = if is_dir {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            match result {
+                Ok(()) => {
+                    ts.local.entries.clear(); // trigger refresh
+                    self.status_message = "已删除".into();
+                }
+                Err(e) => {
+                    self.status_message = format!("删除失败: {}", e);
+                }
+            }
+            return;
+        }
+        // Remote delete is async — handled in event_loop
+    }
+
+    // ------------------------------------------------------------------
+    // Event loop
+    // ------------------------------------------------------------------
+
     pub async fn run(&mut self) -> Result<()> {
         let mut stdout = stdout();
         crossterm::terminal::enable_raw_mode()?;
@@ -300,7 +600,8 @@ impl App {
                             AppState::List => self.handle_list_key(key),
                             AppState::Form(_) => self.handle_form_key(key),
                             AppState::DeleteConfirm { .. } => self.handle_delete_key(key),
-                            AppState::Connecting { .. } => {}
+                            AppState::Transfer(_) => self.handle_transfer_key(key),
+                            AppState::Connecting { .. } | AppState::TransferConnecting { .. } => {}
                         }
                     }
                     Event::Resize(_, _) => {}
@@ -308,11 +609,7 @@ impl App {
                 }
             }
 
-            // Handle SSH connection: leave the alt-screen, run SSH, restore alt-screen.
-            // Raw mode stays enabled throughout — toggling it leaves a brief cooked-mode
-            // window where the terminal's replies to our escape sequences get mangled by
-            // the line discipline, which in turn corrupts crossterm's parser state and
-            // makes the first Ctrl-C after reconnect get eaten.
+            // --- SSH interactive connect (existing) ---
             if let AppState::Connecting { index } = self.state {
                 let server = self.servers[index].clone();
                 self.status_message = format!("正在连接 {}...", server.name);
@@ -336,10 +633,6 @@ impl App {
                 let backend = CrosstermBackend::new(new_stdout);
                 *terminal = Terminal::new(backend)?;
 
-                // The terminal emulator replies to EnterAlternateScreen / EnableMouseCapture
-                // asynchronously. Sleep briefly so those replies actually land, then drain
-                // them as complete events — otherwise the parser holds a partial sequence
-                // and the user's first Ctrl-C gets appended to it and misparsed.
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 unsafe { libc::tcflush(std::io::stdin().as_raw_fd(), libc::TCIFLUSH); }
                 while event::poll(Duration::from_millis(20))? {
@@ -352,6 +645,174 @@ impl App {
                     Err(e) => self.status_message = format!("连接失败: {:#}", e),
                 }
             }
+
+            // --- SFTP transfer connect ---
+            if let AppState::TransferConnecting { index } = self.state {
+                let server = self.servers[index].clone();
+                self.status_message = format!("正在连接 SFTP: {}...", server.name);
+
+                match transfer::connect(&server).await {
+                    Ok(session) => {
+                        let home = session.home.clone();
+                        let sftp_home = home.clone();
+                        // List initial directories
+                        let local_entries = tokio::task::spawn_blocking(|| list_local_dir("."))
+                            .await
+                            .context("读取本地目录失败")?
+                            .unwrap_or_default();
+                        let remote_entries = transfer::read_dir(&session.sftp, &sftp_home)
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|e| FileEntry { name: e.name, is_dir: e.is_dir, size: e.size, mtime: e.mtime })
+                            .collect::<Vec<_>>();
+                        let local_path = std::env::current_dir()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| "/".into());
+
+                        self.state = AppState::Transfer(Box::new(TransferState {
+                            server_name: server.name,
+                            session: Some(session),
+                            local: TransferPanel {
+                                path: local_path,
+                                entries: local_entries,
+                                selected: 0,
+                            },
+                            remote: TransferPanel {
+                                path: home,
+                                entries: remote_entries,
+                                selected: 0,
+                            },
+                            active_panel: Panel::Remote,
+                            progress: None,
+                            confirm_delete: None,
+                            transfer_task: None,
+                            cancel: None,
+                        }));
+                        self.status_message = "文件传输模式 | Tab 切换面板 | ↑↓ 导航 | u 上传 | w 下载 | Del 删除".into();
+                    }
+                    Err(e) => {
+                        self.state = AppState::List;
+                        self.status_message = format!("SFTP 连接失败: {:#}", e);
+                    }
+                }
+            }
+
+            // --- Transfer mode: refresh panels + handle async operations ---
+            if let AppState::Transfer(ts) = &mut self.state {
+                // Refresh local panel if empty
+                if ts.local.entries.is_empty() {
+                    if let Ok(entries) = list_local_dir(&ts.local.path) {
+                        ts.local.entries = entries;
+                        if ts.local.selected >= ts.local.entries.len() && !ts.local.entries.is_empty() {
+                            ts.local.selected = ts.local.entries.len() - 1;
+                        }
+                    }
+                }
+                // Refresh remote panel if empty
+                if ts.remote.entries.is_empty() {
+                    if let Some(ref session) = ts.session {
+                        if let Ok(entries) = transfer::read_dir(&session.sftp, &ts.remote.path).await {
+                            ts.remote.entries = entries.into_iter()
+                                .map(|e| FileEntry { name: e.name, is_dir: e.is_dir, size: e.size, mtime: e.mtime })
+                                .collect();
+                            if ts.remote.selected >= ts.remote.entries.len() && !ts.remote.entries.is_empty() {
+                                ts.remote.selected = ts.remote.entries.len() - 1;
+                            }
+                        }
+                    }
+                }
+                // Handle remote delete
+                if let Some((panel, ref path, is_dir)) = ts.confirm_delete.clone() {
+                    if panel == Panel::Remote {
+                        if let Some(ref session) = ts.session {
+                            let result = if is_dir {
+                                transfer::remove_dir(&session.sftp, path).await
+                            } else {
+                                transfer::remove_file(&session.sftp, path).await
+                            };
+                            match result {
+                                Ok(()) => {
+                                    ts.remote.entries.clear(); // trigger refresh
+                                    self.status_message = "已删除".into();
+                                }
+                                Err(e) => {
+                                    self.status_message = format!("删除失败: {:#}", e);
+                                }
+                            }
+                            ts.confirm_delete = None;
+                        }
+                    }
+                }
+
+                // Poll transfer task — check if completed
+                let mut transfer_done = false;
+                if let Some(ref task) = ts.transfer_task {
+                    if task.is_finished() {
+                        transfer_done = true;
+                    }
+                }
+                if transfer_done {
+                    if let Some(task) = ts.transfer_task.take() {
+                        match task.await {
+                            Ok(Ok(msg)) => {
+                                self.status_message = msg;
+                            }
+                            Ok(Err(e)) => {
+                                self.status_message = format!("传输失败: {:#}", e);
+                            }
+                            Err(_) => {
+                                self.status_message = "传输任务异常".into();
+                            }
+                        }
+                    }
+                    ts.progress = None;
+                    ts.local.entries.clear();
+                    ts.remote.entries.clear();
+                }
+                if let Some((panel, ref path, is_dir)) = ts.confirm_delete.clone() {
+                    if panel == Panel::Remote {
+                        if let Some(ref session) = ts.session {
+                            let result = if is_dir {
+                                transfer::remove_dir(&session.sftp, path).await
+                            } else {
+                                transfer::remove_file(&session.sftp, path).await
+                            };
+                            match result {
+                                Ok(()) => {
+                                    ts.remote.entries.clear(); // trigger refresh
+                                    self.status_message = "已删除".into();
+                                }
+                                Err(e) => {
+                                    self.status_message = format!("删除失败: {:#}", e);
+                                }
+                            }
+                            ts.confirm_delete = None;
+                        }
+                    }
+                }
+                if let Some((panel, ref path, is_dir)) = ts.confirm_delete.clone() {
+                    if panel == Panel::Remote {
+                        if let Some(ref session) = ts.session {
+                            let result = if is_dir {
+                                transfer::remove_dir(&session.sftp, path).await
+                            } else {
+                                transfer::remove_file(&session.sftp, path).await
+                            };
+                            match result {
+                                Ok(()) => {
+                                    ts.remote.entries.clear(); // trigger refresh
+                                    self.status_message = "已删除".into();
+                                }
+                                Err(e) => {
+                                    self.status_message = format!("删除失败: {:#}", e);
+                                }
+                            }
+                            ts.confirm_delete = None;
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -361,4 +822,56 @@ impl FormState {
     pub fn active_mut(&mut self) -> &mut FormField {
         &mut self.fields[self.active_field]
     }
+}
+
+// ------------------------------------------------------------------
+// Helpers
+// ------------------------------------------------------------------
+
+fn human_size_str(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{}B", bytes)
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1}K", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1}M", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2}G", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn list_local_dir(path: &str) -> Result<Vec<FileEntry>> {
+    let mut entries = Vec::new();
+    let dir = std::fs::read_dir(path)
+        .with_context(|| format!("无法读取本地目录: {}", path))?;
+    for entry in dir {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue; // skip hidden files
+        }
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let size = if is_dir {
+            0
+        } else {
+            entry.metadata().map(|m| m.len()).unwrap_or(0)
+        };
+        let mtime = entry.metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        entries.push(FileEntry { name, is_dir, size, mtime });
+    }
+    entries.sort_by(|a, b| {
+        a.is_dir
+            .cmp(&b.is_dir)
+            .reverse()
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(entries)
 }

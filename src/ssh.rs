@@ -1,8 +1,8 @@
 use crate::models::Server;
 use anyhow::{Context, Result};
-use async_trait::async_trait;
 use russh::client::{self, Handler};
 use russh::ChannelMsg;
+use std::future::Future;
 use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -10,15 +10,14 @@ use tokio::io::AsyncWriteExt;
 
 struct ClientHandler;
 
-#[async_trait]
 impl Handler for ClientHandler {
     type Error = anyhow::Error;
 
-    async fn check_server_key(
+    fn check_server_key(
         &mut self,
-        _server_public_key: &russh_keys::key::PublicKey,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+        _server_public_key: &russh::keys::PublicKey,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        async move { Ok(true) }
     }
 }
 

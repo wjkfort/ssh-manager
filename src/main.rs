@@ -2,6 +2,7 @@ mod app;
 mod models;
 mod ssh;
 mod storage;
+mod transfer;
 mod ui;
 
 use anyhow::Result;

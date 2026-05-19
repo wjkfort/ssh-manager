@@ -4,14 +4,13 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-ratatui = { version = "0.28", features = ["crossterm"] }
-crossterm = "0.28"
+ratatui = { version = "0.30", features = ["crossterm"] }
+crossterm = "0.29"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
-russh = "0.45"
-russh-keys = "0.45"
-async-trait = "0.1"
+russh = "0.60"
+russh-sftp = "2.1.2"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
-dirs = "5"
+dirs = "6"
 libc = "0.2"
