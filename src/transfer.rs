@@ -4,11 +4,11 @@
 //! via the "sftp" subsystem. Public methods provide the building blocks
 //! for the TUI file browser: list directory, upload, download, mkdir, rm.
 
+use crate::handler;
 use crate::models::Server;
 use anyhow::{Context, Result};
 use russh::client;
 use russh_sftp::client::SftpSession;
-use std::future::Future;
 use std::sync::Arc;
 
 // ------------------------------------------------------------------
@@ -49,24 +49,10 @@ async fn ensure_parent_dirs(sftp: &SftpSession, path: &str) -> Result<()> {
 /// An active SSH + SFTP session for a remote server.
 pub struct TransferSession {
     /// Held to keep the SSH connection alive.
-    _handle: client::Handle<SftpHandler>,
+    _handle: client::Handle<handler::Handler>,
     pub sftp: Arc<SftpSession>,
     /// Default home path on the remote server.
     pub home: String,
-}
-
-/// Minimal handler — only server key check is needed.
-struct SftpHandler;
-
-impl client::Handler for SftpHandler {
-    type Error = anyhow::Error;
-
-    fn check_server_key(
-        &mut self,
-        _server_public_key: &russh::keys::PublicKey,
-    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-        async move { Ok(true) }
-    }
 }
 
 /// Connect to `server`, authenticate, open SFTP subsystem.
@@ -74,7 +60,7 @@ pub async fn connect(server: &Server) -> Result<TransferSession> {
     let config = Arc::new(client::Config::default());
     let addr = format!("{}:{}", server.ip, server.port);
 
-    let mut handle = client::connect(config, addr.as_str(), SftpHandler)
+    let mut handle = client::connect(config, addr.as_str(), handler::Handler)
         .await
         .context("SFTP — 连接失败")?;
 

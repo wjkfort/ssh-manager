@@ -1,25 +1,12 @@
+use crate::handler;
 use crate::models::Server;
 use anyhow::{Context, Result};
-use russh::client::{self, Handler};
+use russh::client;
 use russh::ChannelMsg;
-use std::future::Future;
 use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
-
-struct ClientHandler;
-
-impl Handler for ClientHandler {
-    type Error = anyhow::Error;
-
-    fn check_server_key(
-        &mut self,
-        _server_public_key: &russh::keys::PublicKey,
-    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-        async move { Ok(true) }
-    }
-}
 
 /// Connect to a server, allocate a PTY, start an interactive shell,
 /// and forward terminal I/O bi-directionally.
@@ -27,7 +14,7 @@ impl Handler for ClientHandler {
 /// Caller must already have the terminal in raw mode.
 pub async fn connect_and_shell(server: &Server) -> Result<()> {
     let config = Arc::new(client::Config::default());
-    let handler = ClientHandler;
+    let handler = handler::Handler;
 
     let addr = format!("{}:{}", server.ip, server.port);
     let mut session = client::connect(config, addr.as_str(), handler)

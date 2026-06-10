@@ -1,4 +1,5 @@
-use crate::app::{App, AppState, Panel};
+use crate::app::{App, AppState};
+use crate::app_transfer::{Panel, TransferPanel, TransferState};
 use crate::models::FormField;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -182,7 +183,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
 fn render_transfer_view(
     frame: &mut Frame,
     area: Rect,
-    ts: &crate::app::TransferState,
+    ts: &TransferState,
 ) {
     let vert = Layout::default()
         .direction(Direction::Vertical)
@@ -248,7 +249,7 @@ fn render_file_panel(
     frame: &mut Frame,
     area: Rect,
     title: &str,
-    panel: &crate::app::TransferPanel,
+    panel: &TransferPanel,
     active: bool,
 ) {
     let border_style = if active {
