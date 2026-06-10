@@ -20,6 +20,8 @@ pub enum Panel {
 pub struct TransferPanel {
     pub path: String,
     pub entries: Vec<FileEntry>,
+    /// Unfiltered snapshot from the last directory load.
+    pub base_entries: Vec<FileEntry>,
     pub selected: usize,
 }
 
@@ -41,6 +43,10 @@ pub struct TransferState {
     pub confirm_delete: Option<(Panel, String, bool)>,
     pub transfer_task: Option<tokio::task::JoinHandle<Result<String, anyhow::Error>>>,
     pub cancel: Option<tokio::sync::watch::Sender<bool>>,
+    /// Fuzzy-filter string for file search (empty = no filter).
+    pub filter: String,
+    /// Whether the user is currently typing a filter (/ mode).
+    pub search_mode: bool,
 }
 
 // ------------------------------------------------------------------
@@ -80,12 +86,14 @@ impl TransferState {
             session: Some(session),
             local: TransferPanel {
                 path: local_path,
-                entries: local_entries,
+                entries: local_entries.clone(),
+                base_entries: local_entries,
                 selected: 0,
             },
             remote: TransferPanel {
                 path: home,
-                entries: remote_entries,
+                entries: remote_entries.clone(),
+                base_entries: remote_entries,
                 selected: 0,
             },
             active_panel: Panel::Remote,
@@ -93,16 +101,19 @@ impl TransferState {
             confirm_delete: None,
             transfer_task: None,
             cancel: None,
+            filter: String::new(),
+            search_mode: false,
         })
     }
 
     /// Per-frame async maintenance: refresh empty panels, handle remote deletes,
     /// poll transfer task completion.
     pub async fn tick(&mut self, status: &mut String) {
-        // Refresh local panel if empty
-        if self.local.entries.is_empty() {
+        // Refresh local panel if base_entries is empty
+        if self.local.base_entries.is_empty() {
             if let Ok(entries) = list_local_dir(&self.local.path) {
-                self.local.entries = entries;
+                self.local.base_entries = entries;
+                self.local.entries = Self::apply_filter_to(&self.filter, &self.local.base_entries);
                 if self.local.selected >= self.local.entries.len()
                     && !self.local.entries.is_empty()
                 {
@@ -111,11 +122,11 @@ impl TransferState {
             }
         }
 
-        // Refresh remote panel if empty
-        if self.remote.entries.is_empty() {
+        // Refresh remote panel if base_entries is empty
+        if self.remote.base_entries.is_empty() {
             if let Some(ref session) = self.session {
                 if let Ok(entries) = transfer::read_dir(&session.sftp, &self.remote.path).await {
-                    self.remote.entries = entries
+                    let mapped: Vec<FileEntry> = entries
                         .into_iter()
                         .map(|e| FileEntry {
                             name: e.name,
@@ -124,11 +135,28 @@ impl TransferState {
                             mtime: e.mtime,
                         })
                         .collect();
+                    self.remote.base_entries = mapped;
+                    self.remote.entries = Self::apply_filter_to(&self.filter, &self.remote.base_entries);
                     if self.remote.selected >= self.remote.entries.len()
                         && !self.remote.entries.is_empty()
                     {
                         self.remote.selected = self.remote.entries.len() - 1;
                     }
+                }
+            }
+        }
+
+        // Re-apply filter if the active panel has base_entries but empty entries
+        // (triggered after an async remote delete clears entries)
+        {
+            let panel = match self.active_panel {
+                Panel::Local => &mut self.local,
+                Panel::Remote => &mut self.remote,
+            };
+            if panel.entries.is_empty() && !panel.base_entries.is_empty() {
+                panel.entries = Self::apply_filter_to(&self.filter, &panel.base_entries);
+                if panel.selected >= panel.entries.len() && !panel.entries.is_empty() {
+                    panel.selected = panel.entries.len() - 1;
                 }
             }
         }
@@ -144,6 +172,7 @@ impl TransferState {
                 match result {
                     Ok(()) => {
                         self.remote.entries.clear();
+                        self.remote.base_entries.clear();
                         *status = "已删除".into();
                     }
                     Err(e) => {
@@ -171,7 +200,9 @@ impl TransferState {
             }
             self.progress = None;
             self.local.entries.clear();
+            self.local.base_entries.clear();
             self.remote.entries.clear();
+            self.remote.base_entries.clear();
         }
     }
 
@@ -188,6 +219,30 @@ impl TransferState {
         }
 
         let action = {
+            // --- Search mode ---
+            if self.search_mode {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.filter.clear();
+                        self.search_mode = false;
+                        self.reapply_filter_to_active();
+                    }
+                    KeyCode::Enter => {
+                        self.search_mode = false;
+                    }
+                    KeyCode::Backspace => {
+                        self.filter.pop();
+                        self.reapply_filter_to_active();
+                    }
+                    KeyCode::Char(ch) => {
+                        self.filter.push(ch);
+                        self.reapply_filter_to_active();
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+
             // Handle confirm-delete sub-mode first
             if self.confirm_delete.is_some() {
                 match key.code {
@@ -204,6 +259,7 @@ impl TransferState {
                             match result {
                                 Ok(()) => {
                                     self.local.entries.clear();
+                                    self.local.base_entries.clear();
                                     *status = "已删除".into();
                                 }
                                 Err(e) => {
@@ -233,10 +289,18 @@ impl TransferState {
                     return true;
                 }
                 KeyCode::Tab => {
+                    self.filter.clear();
+                    self.search_mode = false;
+                    self.reapply_filter_to_active();
                     self.active_panel = match self.active_panel {
                         Panel::Local => Panel::Remote,
                         Panel::Remote => Panel::Local,
                     };
+                    return false;
+                }
+                KeyCode::Char('/') => {
+                    self.filter.clear();
+                    self.search_mode = true;
                     return false;
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -324,6 +388,33 @@ impl TransferState {
 // ------------------------------------------------------------------
 
 impl TransferState {
+    /// Apply the current filter to a base-entries snapshot.
+    fn apply_filter_to(filter: &str, base: &[FileEntry]) -> Vec<FileEntry> {
+        if filter.is_empty() {
+            base.to_vec()
+        } else {
+            base.iter()
+                .filter(|e| fuzzy_match(filter, &e.name))
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// Re-apply filter to the currently active panel's entries from base_entries.
+    fn reapply_filter_to_active(&mut self) {
+        let panel = match self.active_panel {
+            Panel::Local => &mut self.local,
+            Panel::Remote => &mut self.remote,
+        };
+        let filtered = Self::apply_filter_to(&self.filter, &panel.base_entries);
+        panel.entries = filtered;
+        if panel.selected >= panel.entries.len() && !panel.entries.is_empty() {
+            panel.selected = panel.entries.len() - 1;
+        } else if panel.entries.is_empty() {
+            panel.selected = 0;
+        }
+    }
+
     /// Navigate into the selected directory.
     fn navigate_into(&mut self) {
         let panel = match self.active_panel {
@@ -341,6 +432,9 @@ impl TransferState {
         panel.path = new_path;
         panel.selected = 0;
         panel.entries.clear();
+        panel.base_entries.clear();
+        self.filter.clear();
+        self.search_mode = false;
     }
 
     /// Navigate up one directory level.
@@ -357,6 +451,9 @@ impl TransferState {
             };
             panel.selected = 0;
             panel.entries.clear();
+            panel.base_entries.clear();
+            self.filter.clear();
+            self.search_mode = false;
         }
     }
 
@@ -458,6 +555,22 @@ impl TransferState {
 // ------------------------------------------------------------------
 // Free helpers
 // ------------------------------------------------------------------
+
+/// Fuzzy match: every char of `pattern` must appear in `name` in order.
+/// Case-insensitive.  "fz" matches "FuzzySearch", ".gi" matches ".gitignore".
+fn fuzzy_match(pattern: &str, name: &str) -> bool {
+    let pattern = pattern.to_lowercase();
+    let mut chars = pattern.chars();
+    let mut target = chars.next();
+    for c in name.chars().flat_map(|c| c.to_lowercase()) {
+        match target {
+            Some(t) if t == c => target = chars.next(),
+            Some(_) => {}
+            None => return true,
+        }
+    }
+    target.is_none()
+}
 
 fn human_size_str(bytes: u64) -> String {
     if bytes < 1024 {

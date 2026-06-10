@@ -241,8 +241,8 @@ fn render_transfer_view(
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(vert[1]);
 
-    render_file_panel(frame, panes[0], "本地", &ts.local, ts.active_panel == Panel::Local);
-    render_file_panel(frame, panes[1], "远程", &ts.remote, ts.active_panel == Panel::Remote);
+    render_file_panel(frame, panes[0], "本地", &ts.local, ts.active_panel == Panel::Local, ts.search_mode, &ts.filter);
+    render_file_panel(frame, panes[1], "远程", &ts.remote, ts.active_panel == Panel::Remote, ts.search_mode, &ts.filter);
 }
 
 fn render_file_panel(
@@ -251,6 +251,8 @@ fn render_file_panel(
     title: &str,
     panel: &TransferPanel,
     active: bool,
+    search_mode: bool,
+    filter: &str,
 ) {
     let border_style = if active {
         Style::default().fg(ACCENT)
@@ -265,12 +267,41 @@ fn render_file_panel(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    // Reserve bottom row for search bar when active panel has filter/search active
+    let show_search = active && (search_mode || !filter.is_empty());
+    let (list_area, search_area) = if show_search {
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        (parts[0], Some(parts[1]))
+    } else {
+        (inner, None)
+    };
+
+    // Search bar
+    if let Some(sa) = search_area {
+        let cursor = if search_mode { "█" } else { "" };
+        let line = format!("/{}{}", filter, cursor);
+        let style = if search_mode {
+            Style::default().fg(ACCENT)
+        } else {
+            Style::default().fg(DIM_FG)
+        };
+        frame.render_widget(Paragraph::new(Span::styled(line, style)), sa);
+    }
+
     // Only show entries that fit
-    let max_rows = inner.height as usize;
+    let max_rows = list_area.height as usize;
     if panel.entries.is_empty() {
+        let msg = if show_search && !filter.is_empty() {
+            " (无匹配)"
+        } else {
+            " (空)"
+        };
         frame.render_widget(
-            Paragraph::new(" (空)").style(Style::default().fg(DIM_FG)),
-            inner,
+            Paragraph::new(msg).style(Style::default().fg(DIM_FG)),
+            list_area,
         );
         return;
     }
@@ -311,7 +342,7 @@ fn render_file_panel(
 
     frame.render_widget(
         Paragraph::new(lines),
-        inner,
+        list_area,
     );
 }
 
