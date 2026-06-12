@@ -335,7 +335,8 @@ impl App {
                 crossterm::execute!(
                     io::stdout(),
                     crossterm::terminal::LeaveAlternateScreen,
-                    crossterm::event::DisableMouseCapture
+                    crossterm::event::DisableMouseCapture,
+                    crossterm::cursor::Show
                 )?;
 
                 let ssh_result = ssh::connect_and_shell(&server).await;
