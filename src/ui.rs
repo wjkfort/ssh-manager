@@ -313,37 +313,76 @@ fn render_file_panel(
     };
     let visible = &panel.entries[start..panel.entries.len().min(start + max_rows)];
 
-    let lines: Vec<Line> = visible.iter().enumerate().map(|(i, entry)| {
-        let idx = start + i;
-        let is_selected = idx == panel.selected && active;
-        let prefix = if is_selected { "> " } else { "  " };
+    // Fixed columns: name (flex) | size (right) | mtime (fixed width)
+    // Layout: "  " + name + " " + size + " " + time
+    const SIZE_W: usize = 10; // e.g. "123.4 MB", "<DIR>"
+    const TIME_W: usize = 16; // "YYYY-MM-DD HH:MM"
+    let total_w = list_area.width as usize;
+    let name_w = total_w
+        .saturating_sub(2 /* prefix */)
+        .saturating_sub(1 /* gap */)
+        .saturating_sub(SIZE_W)
+        .saturating_sub(1 /* gap */)
+        .saturating_sub(TIME_W)
+        .max(4);
 
-        let name_style = if entry.is_dir {
-            Style::default().fg(DIR_COLOR)
-        } else {
-            Style::default()
-        };
+    let lines: Vec<Line> = visible
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let idx = start + i;
+            let is_selected = idx == panel.selected && active;
+            let prefix = if is_selected { "> " } else { "  " };
 
-        let base = if is_selected {
-            Style::default().bg(HIGHLIGHT_BG)
-        } else {
-            Style::default()
-        };
+            let name_style = if entry.is_dir {
+                Style::default().fg(DIR_COLOR)
+            } else {
+                Style::default()
+            };
 
-        let t = entry.display_time();
-        let line = if t.is_empty() {
-            format!("{}{}  {}", prefix, entry.name, entry.display_size())
-        } else {
-            format!("{}{}  {}  {}", prefix, entry.name, entry.display_size(), t)
-        };
+            let base = if is_selected {
+                Style::default().bg(HIGHLIGHT_BG)
+            } else {
+                Style::default()
+            };
 
-        Line::from(Span::styled(line, base.patch(name_style)))
-    }).collect();
+            let name = truncate_pad(&entry.name, name_w);
+            let size = format!("{:>width$}", entry.display_size(), width = SIZE_W);
+            let time = {
+                let t = entry.display_time();
+                if t.is_empty() {
+                    format!("{:width$}", "", width = TIME_W)
+                } else {
+                    format!("{:<width$}", t, width = TIME_W)
+                }
+            };
 
-    frame.render_widget(
-        Paragraph::new(lines),
-        list_area,
-    );
+            Line::from(vec![
+                Span::styled(prefix, base),
+                Span::styled(name, base.patch(name_style)),
+                Span::styled(format!(" {size} {time}"), base.fg(DIM_FG)),
+            ])
+        })
+        .collect();
+
+    frame.render_widget(Paragraph::new(lines), list_area);
+}
+
+/// Truncate to `width` display cells and left-pad/right-pad with spaces.
+/// Uses char count as a simple width proxy (ASCII-heavy filenames).
+fn truncate_pad(s: &str, width: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= width {
+        let mut out: String = chars.into_iter().collect();
+        out.push_str(&" ".repeat(width - out.chars().count()));
+        out
+    } else if width <= 1 {
+        "…".chars().take(width).collect()
+    } else {
+        let mut out: String = chars.into_iter().take(width - 1).collect();
+        out.push('…');
+        out
+    }
 }
 
 fn center_rect(area: Rect, width: u16, height: u16) -> Rect {
