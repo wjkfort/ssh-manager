@@ -136,15 +136,32 @@ pub async fn read_dir(sftp: &SftpSession, path: &str) -> Result<Vec<RemoteEntry>
     Ok(entries)
 }
 
+fn path_basename(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+}
+
+fn is_cancelled(cancel: &tokio::sync::watch::Receiver<bool>) -> bool {
+    *cancel.borrow()
+}
+
+fn cancel_err() -> anyhow::Error {
+    anyhow::anyhow!("已取消")
+}
+
 /// Upload a local file to the remote server.
 pub async fn upload_file(
     sftp: &SftpSession,
     local_path: &str,
     remote_path: &str,
     progress: tokio::sync::watch::Sender<(String, u64, u64)>,
+    cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<u64> {
     use russh_sftp::protocol::OpenFlags;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    if is_cancelled(&cancel) {
+        return Err(cancel_err());
+    }
 
     // Ensure remote parent directory exists
     ensure_parent_dirs(sftp, remote_path).await
@@ -154,6 +171,8 @@ pub async fn upload_file(
         .await
         .with_context(|| format!("无法读取本地文件: {}", local_path))?;
     let total = meta.len();
+    let label = path_basename(local_path).to_string();
+    let _ = progress.send((label.clone(), 0, total));
 
     let mut local = tokio::fs::File::open(local_path)
         .await
@@ -170,13 +189,16 @@ pub async fn upload_file(
     let mut buf = vec![0u8; 32768];
     let mut sent: u64 = 0;
     loop {
+        if is_cancelled(&cancel) {
+            return Err(cancel_err());
+        }
         let n = local.read(&mut buf).await?;
         if n == 0 {
             break;
         }
         remote.write_all(&buf[..n]).await?;
         sent += n as u64;
-        let _ = progress.send(("上传中".into(), sent, total));
+        let _ = progress.send((label.clone(), sent, total));
     }
     remote.flush().await?;
     remote.shutdown().await?;
@@ -189,15 +211,22 @@ pub async fn download_file(
     remote_path: &str,
     local_path: &str,
     progress: tokio::sync::watch::Sender<(String, u64, u64)>,
+    cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<u64> {
     use russh_sftp::protocol::OpenFlags;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    if is_cancelled(&cancel) {
+        return Err(cancel_err());
+    }
 
     let mut remote = sftp
         .open_with_flags(remote_path, OpenFlags::READ)
         .await
         .with_context(|| format!("无法打开远程文件: {}", remote_path))?;
     let total = remote.metadata().await.ok().map(|m| m.len()).unwrap_or(0);
+    let label = path_basename(remote_path).to_string();
+    let _ = progress.send((label.clone(), 0, total));
 
     let mut local = tokio::fs::File::create(local_path)
         .await
@@ -206,13 +235,16 @@ pub async fn download_file(
     let mut buf = vec![0u8; 32768];
     let mut received: u64 = 0;
     loop {
+        if is_cancelled(&cancel) {
+            return Err(cancel_err());
+        }
         let n = remote.read(&mut buf).await?;
         if n == 0 {
             break;
         }
         local.write_all(&buf[..n]).await?;
         received += n as u64;
-        let _ = progress.send(("下载中".into(), received, total));
+        let _ = progress.send((label.clone(), received, total));
     }
     local.flush().await?;
     remote.shutdown().await?;
@@ -225,7 +257,12 @@ pub async fn upload_dir(
     local_dir: &str,
     remote_dir: &str,
     progress: tokio::sync::watch::Sender<(String, u64, u64)>,
+    cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<u64> {
+    if is_cancelled(&cancel) {
+        return Err(cancel_err());
+    }
+
     let mut total_bytes: u64 = 0;
 
     // Ensure remote parent dirs exist, then create the target dir
@@ -238,17 +275,33 @@ pub async fn upload_dir(
         .with_context(|| format!("无法读取本地目录: {}", local_dir))?;
 
     while let Some(entry) = entries.next_entry().await? {
+        if is_cancelled(&cancel) {
+            return Err(cancel_err());
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         let local_path = format!("{}/{}", local_dir.trim_end_matches('/'), name);
         let remote_path = format!("{}/{}", remote_dir.trim_end_matches('/'), name);
         let file_type = entry.file_type().await?;
 
         if file_type.is_dir() {
-            let bytes = Box::pin(upload_dir(sftp, &local_path, &remote_path, progress.clone())).await?;
+            let bytes = Box::pin(upload_dir(
+                sftp,
+                &local_path,
+                &remote_path,
+                progress.clone(),
+                cancel.clone(),
+            ))
+            .await?;
             total_bytes += bytes;
         } else if file_type.is_file() {
-            let _ = progress.send((format!("上传: {}", name), 0, 0));
-            let bytes = upload_file(sftp, &local_path, &remote_path, progress.clone()).await?;
+            let bytes = upload_file(
+                sftp,
+                &local_path,
+                &remote_path,
+                progress.clone(),
+                cancel.clone(),
+            )
+            .await?;
             total_bytes += bytes;
         }
     }
@@ -262,7 +315,12 @@ pub async fn download_dir(
     remote_dir: &str,
     local_dir: &str,
     progress: tokio::sync::watch::Sender<(String, u64, u64)>,
+    cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<u64> {
+    if is_cancelled(&cancel) {
+        return Err(cancel_err());
+    }
+
     let mut total_bytes: u64 = 0;
 
     // Create local directory
@@ -273,15 +331,31 @@ pub async fn download_dir(
     let entries = read_dir(sftp, remote_dir).await?;
 
     for entry in entries {
+        if is_cancelled(&cancel) {
+            return Err(cancel_err());
+        }
         let remote_path = format!("{}/{}", remote_dir.trim_end_matches('/'), entry.name);
         let local_path = format!("{}/{}", local_dir.trim_end_matches('/'), entry.name);
 
         if entry.is_dir {
-            let bytes = Box::pin(download_dir(sftp, &remote_path, &local_path, progress.clone())).await?;
+            let bytes = Box::pin(download_dir(
+                sftp,
+                &remote_path,
+                &local_path,
+                progress.clone(),
+                cancel.clone(),
+            ))
+            .await?;
             total_bytes += bytes;
         } else {
-            let _ = progress.send((format!("下载: {}", entry.name), 0, 0));
-            let bytes = download_file(sftp, &remote_path, &local_path, progress.clone()).await?;
+            let bytes = download_file(
+                sftp,
+                &remote_path,
+                &local_path,
+                progress.clone(),
+                cancel.clone(),
+            )
+            .await?;
             total_bytes += bytes;
         }
     }

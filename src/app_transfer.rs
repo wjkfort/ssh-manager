@@ -40,6 +40,8 @@ pub struct TransferState {
     pub remote: TransferPanel,
     pub active_panel: Panel,
     pub progress: Option<TransferProgress>,
+    /// Latest progress from the worker (`filename`, `bytes_done`, `bytes_total`).
+    progress_rx: Option<tokio::sync::watch::Receiver<(String, u64, u64)>>,
     pub confirm_delete: Option<(Panel, String, bool)>,
     pub transfer_task: Option<tokio::task::JoinHandle<Result<String, anyhow::Error>>>,
     pub cancel: Option<tokio::sync::watch::Sender<bool>>,
@@ -98,6 +100,7 @@ impl TransferState {
             },
             active_panel: Panel::Remote,
             progress: None,
+            progress_rx: None,
             confirm_delete: None,
             transfer_task: None,
             cancel: None,
@@ -183,6 +186,16 @@ impl TransferState {
             self.confirm_delete = None;
         }
 
+        // Sync live progress from the worker into UI state
+        if let Some(ref rx) = self.progress_rx {
+            let (name, done, total) = rx.borrow().clone();
+            if let Some(ref mut prog) = self.progress {
+                prog.filename = name;
+                prog.bytes_done = done;
+                prog.bytes_total = total;
+            }
+        }
+
         // Poll transfer task — check if completed
         let transfer_done = self
             .transfer_task
@@ -194,11 +207,20 @@ impl TransferState {
             if let Some(task) = self.transfer_task.take() {
                 match task.await {
                     Ok(Ok(msg)) => *status = msg,
-                    Ok(Err(e)) => *status = format!("传输失败: {:#}", e),
+                    Ok(Err(e)) => {
+                        let msg = format!("{:#}", e);
+                        *status = if msg.contains("已取消") {
+                            "传输已取消".into()
+                        } else {
+                            format!("传输失败: {}", msg)
+                        };
+                    }
                     Err(_) => *status = "传输任务异常".into(),
                 }
             }
             self.progress = None;
+            self.progress_rx = None;
+            self.cancel = None;
             self.local.entries.clear();
             self.local.base_entries.clear();
             self.remote.entries.clear();
@@ -285,6 +307,14 @@ impl TransferState {
 
             match key.code {
                 KeyCode::Esc => {
+                    // Cancel in-flight transfer instead of leaving the mode
+                    if self.transfer_task.is_some() {
+                        if let Some(ref cancel) = self.cancel {
+                            let _ = cancel.send(true);
+                        }
+                        *status = "正在取消传输...".into();
+                        return false;
+                    }
                     *status = "已退出文件传输".into();
                     return true;
                 }
@@ -467,6 +497,11 @@ impl TransferState {
         is_dir: bool,
         status: &mut String,
     ) {
+        if self.transfer_task.is_some() {
+            *status = "已有传输进行中，请等待完成或按 Esc 取消".into();
+            return;
+        }
+
         let sftp = match self.session {
             Some(ref session) => session.sftp.clone(),
             None => {
@@ -475,9 +510,24 @@ impl TransferState {
             }
         };
 
-        let (progress_tx, _progress_rx) =
-            tokio::sync::watch::channel(("准备传输".into(), 0u64, 0u64));
-        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        // Seed total for single-file upload so the bar isn't stuck at 0% before the first chunk.
+        let initial_total = if direction == "upload" && !is_dir {
+            std::fs::metadata(&source).map(|m| m.len()).unwrap_or(0)
+        } else if direction == "download" && !is_dir {
+            // Prefer the size already listed in the remote panel.
+            self.remote
+                .entries
+                .iter()
+                .find(|e| e.name == filename)
+                .map(|e| e.size)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let (progress_tx, progress_rx) =
+            tokio::sync::watch::channel((filename.clone(), 0u64, initial_total));
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
         let handle: tokio::task::JoinHandle<Result<String, anyhow::Error>> =
             match (direction, is_dir) {
@@ -487,7 +537,8 @@ impl TransferState {
                     let name = filename.clone();
                     tokio::spawn(async move {
                         let res =
-                            transfer::upload_file(&sftp, &src, &dst, progress_tx).await;
+                            transfer::upload_file(&sftp, &src, &dst, progress_tx, cancel_rx)
+                                .await;
                         match res {
                             Ok(n) => Ok(format!("上传完成: {} ({})", name, human_size_str(n))),
                             Err(e) => Err(e),
@@ -500,7 +551,8 @@ impl TransferState {
                     let name = filename.clone();
                     tokio::spawn(async move {
                         let res =
-                            transfer::upload_dir(&sftp, &src, &dst, progress_tx).await;
+                            transfer::upload_dir(&sftp, &src, &dst, progress_tx, cancel_rx)
+                                .await;
                         match res {
                             Ok(n) => {
                                 Ok(format!("目录上传完成: {} ({})", name, human_size_str(n)))
@@ -514,8 +566,14 @@ impl TransferState {
                     let dst = dest.clone();
                     let name = filename.clone();
                     tokio::spawn(async move {
-                        let res =
-                            transfer::download_file(&sftp, &src, &dst, progress_tx).await;
+                        let res = transfer::download_file(
+                            &sftp,
+                            &src,
+                            &dst,
+                            progress_tx,
+                            cancel_rx,
+                        )
+                        .await;
                         match res {
                             Ok(n) => {
                                 Ok(format!("下载完成: {} ({})", name, human_size_str(n)))
@@ -529,8 +587,14 @@ impl TransferState {
                     let dst = dest.clone();
                     let name = filename.clone();
                     tokio::spawn(async move {
-                        let res =
-                            transfer::download_dir(&sftp, &src, &dst, progress_tx).await;
+                        let res = transfer::download_dir(
+                            &sftp,
+                            &src,
+                            &dst,
+                            progress_tx,
+                            cancel_rx,
+                        )
+                        .await;
                         match res {
                             Ok(n) => {
                                 Ok(format!("目录下载完成: {} ({})", name, human_size_str(n)))
@@ -544,11 +608,13 @@ impl TransferState {
 
         self.transfer_task = Some(handle);
         self.cancel = Some(cancel_tx);
+        self.progress_rx = Some(progress_rx);
         self.progress = Some(TransferProgress {
             filename,
             bytes_done: 0,
-            bytes_total: 0,
+            bytes_total: initial_total,
         });
+        *status = "传输中… Esc 取消".into();
     }
 }
 

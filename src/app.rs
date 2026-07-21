@@ -384,7 +384,7 @@ impl App {
                     Ok(ts) => {
                         self.state = AppState::Transfer(Box::new(ts));
                         self.status_message =
-                            "文件传输模式 | Tab 切换面板 | ↑↓ 导航 | u 上传 | w 下载 | Del 删除"
+                            "文件传输 | Tab 面板 | ↑↓ 导航 | u 上传 | w 下载 | Del 删除 | / 搜索 | Esc 退出"
                                 .into();
                     }
                     Err(e) => {
